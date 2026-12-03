@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+venv/
+.venv/
+*.egg-info/
+
+# Environment & Secrets
+.env
+*.crt
+*.key
+*.pem
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Large Binaries & Media Assets
+*.exe
+*.mp4
+*.avi
+*.mkv
+*.pt
+*.onnx
+*.engine
+ffmpeg/
+mediamtx/mediamtx.exe
+mediamtx/*.log
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

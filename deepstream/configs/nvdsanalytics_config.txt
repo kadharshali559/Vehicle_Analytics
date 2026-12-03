@@ -1,0 +1,15 @@
+[property]
+enable=1
+config-width=1280
+config-height=720
+osd-mode=2
+display-font-size=12
+
+[line-crossing-stream-0]
+enable=1
+# Line crossing direction & coordinates (x1;y1;x2;y2) at Y=400 across 1280x720 frame
+line-crossing-inbound=0;400;1280;400;0;360;1280;440
+line-crossing-outbound=0;400;1280;400;0;440;1280;360
+extended=0
+mode=loose
+class-id=-1

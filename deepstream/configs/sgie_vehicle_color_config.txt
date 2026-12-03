@@ -1,0 +1,25 @@
+# Secondary Inference Engine (SGIE) - Vehicle Color Classification
+# Runs strictly on cropped bounding boxes produced by Primary GIE (operate-on-gie-id=1).
+# Supply your trained VehicleColorNet .etlt / .onnx file under models/color_classifier/.
+
+[property]
+gpu-id=0
+net-scale-factor=1.0
+offsets=103.939;116.779;123.68
+onnx-file=/app/models/color_classifier/vehicle_color_classifier.onnx
+model-engine-file=/app/models/color_classifier/vehicle_color_classifier.onnx_b16_gpu0_fp16.engine
+labelfile-path=/app/deepstream/configs/labels_color.txt
+batch-size=16
+process-mode=2
+model-color-format=1
+network-mode=2
+network-type=1
+classifier-async-mode=0
+classifier-threshold=0.40
+infer-dims=3;224;224
+uff-input-order=0
+gie-unique-id=2
+operate-on-gie-id=1
+operate-on-class-ids=0;1;2;3
+input-object-min-width=32
+input-object-min-height=32

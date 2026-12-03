@@ -1,0 +1,85 @@
+services:
+  mediamtx:
+    image: bluenviron/mediamtx:latest
+    container_name: vehicle-mediamtx
+    ports:
+      - "8554:8554" # RTSP
+      - "8888:8888" # HLS
+      - "8889:8889" # WebRTC
+      - "8189:8189/udp"
+    volumes:
+      - ./mediamtx/mediamtx.yml:/mediamtx.yml:ro
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: vehicle-postgres
+    environment:
+      POSTGRES_DB: ${DB_NAME:-vehicle_analytics}
+      POSTGRES_USER: ${DB_USER:-postgres}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-root}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./database/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-postgres} -d ${DB_NAME:-vehicle_analytics}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  deepstream:
+    build:
+      context: .
+      dockerfile: deepstream/Dockerfile
+    container_name: vehicle-deepstream
+    profiles: ["gpu"]
+    depends_on:
+      mediamtx:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: ${DB_NAME:-vehicle_analytics}
+      DB_USER: ${DB_USER:-postgres}
+      DB_PASSWORD: ${DB_PASSWORD:-root}
+      RTSP_URL: rtsp://mediamtx:8554/traffic
+      ANNOTATED_RTSP_URL: rtsp://mediamtx:8554/annotated
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
+
+  backend:
+    image: python:3.12-slim
+    container_name: vehicle-backend
+    working_dir: /app
+    command: >
+      sh -c "pip install --no-cache-dir fastapi uvicorn psycopg2-binary python-dotenv &&
+             uvicorn backend.main:app --host 0.0.0.0 --port 8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: ${DB_NAME:-vehicle_analytics}
+      DB_USER: ${DB_USER:-postgres}
+      DB_PASSWORD: ${DB_PASSWORD:-root}
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./backend:/app/backend:ro
+      - ./config:/app/config:ro
+    restart: unless-stopped
+
+volumes:
+  pg_data:
