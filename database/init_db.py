@@ -1,68 +1,53 @@
-"""Initialize the PostgreSQL database and apply schema.sql."""
-
-import sys
+import os
 from pathlib import Path
-
 import psycopg2
 from psycopg2.extensions import ISOLATION_LEVEL_AUTOCOMMIT
+from dotenv import load_dotenv
 
-BASE_DIR = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(BASE_DIR))
+ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(ROOT / ".env")
 
-from config.settings import settings  # noqa: E402
+DB_HOST = os.getenv("DB_HOST", "localhost")
+DB_PORT = int(os.getenv("DB_PORT", "5432"))
+DB_NAME = os.getenv("DB_NAME", "vehicle_analytics")
+DB_USER = os.getenv("DB_USER", "postgres")
+DB_PASSWORD = os.getenv("DB_PASSWORD", "postgres")
 
 
-def ensure_database_exists() -> None:
-    """Create the target database if it does not already exist."""
+def init_db():
+    # Create the database if it doesn't exist yet
     conn = psycopg2.connect(
-        host=settings.DB_HOST,
-        port=settings.DB_PORT,
-        database="postgres",
-        user=settings.DB_USER,
-        password=settings.DB_PASSWORD,
+        host=DB_HOST,
+        port=DB_PORT,
+        dbname="postgres",
+        user=DB_USER,
+        password=DB_PASSWORD,
     )
     conn.set_isolation_level(ISOLATION_LEVEL_AUTOCOMMIT)
-    try:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT 1 FROM pg_database WHERE datname = %s",
-                (settings.DB_NAME,),
-            )
-            exists = cur.fetchone() is not None
-            if not exists:
-                cur.execute(f'CREATE DATABASE "{settings.DB_NAME}"')
-                print(f"Created database '{settings.DB_NAME}'.")
-            else:
-                print(f"Database '{settings.DB_NAME}' already exists.")
-    finally:
-        conn.close()
+    with conn.cursor() as cur:
+        cur.execute("SELECT 1 FROM pg_database WHERE datname = %s", (DB_NAME,))
+        if cur.fetchone() is None:
+            cur.execute(f'CREATE DATABASE "{DB_NAME}"')
+            print(f"Created database: {DB_NAME}")
+        else:
+            print(f"Database already exists: {DB_NAME}")
+    conn.close()
 
-
-def apply_schema() -> None:
-    """Execute database/schema.sql against the target database."""
-    schema_path = BASE_DIR / "database" / "schema.sql"
-    schema_sql = schema_path.read_text(encoding="utf-8")
-
+    # Run schema.sql
+    schema = (ROOT / "database" / "schema.sql").read_text(encoding="utf-8")
     conn = psycopg2.connect(
-        host=settings.DB_HOST,
-        port=settings.DB_PORT,
-        database=settings.DB_NAME,
-        user=settings.DB_USER,
-        password=settings.DB_PASSWORD,
+        host=DB_HOST,
+        port=DB_PORT,
+        dbname=DB_NAME,
+        user=DB_USER,
+        password=DB_PASSWORD,
     )
-    try:
-        with conn:
-            with conn.cursor() as cur:
-                cur.execute(schema_sql)
-        print("Applied schema.sql successfully.")
-    finally:
-        conn.close()
+    with conn:
+        with conn.cursor() as cur:
+            cur.execute(schema)
+    conn.close()
+    print("Tables created successfully.")
 
 
 if __name__ == "__main__":
-    try:
-        ensure_database_exists()
-        apply_schema()
-    except Exception as exc:
-        print(f"Database initialization failed: {exc}")
-        sys.exit(1)
+    init_db()

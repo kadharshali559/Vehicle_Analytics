@@ -1,349 +1,371 @@
-"""
-Local Python/CPU Vision Pipeline (Windows/CPU fallback for NVIDIA DeepStream).
-
-Connects to MediaMTX RTSP stream, runs YOLOv8 primary detection + ByteTrack
-multi-object tracking, runs secondary HSV color classification on cropped
-bounding boxes, evaluates virtual line crossing, inserts events asynchronously
-into PostgreSQL, and optionally publishes the annotated feed back to MediaMTX
-for live HLS/WebRTC viewing on the React dashboard.
-"""
-
-from __future__ import annotations
-
 import argparse
-import logging
+import json
+import os
+import queue
 import shutil
 import subprocess
 import sys
+import threading
 import time
+import urllib.request
 from pathlib import Path
-from typing import Optional
+
+# Force TCP for OpenCV RTSP capture to prevent UDP packet loss / H.264 smearing.
+os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
 
 import cv2
+from dotenv import load_dotenv
 from ultralytics import YOLO
 
-BASE_DIR = Path(__file__).resolve().parent.parent
-if str(BASE_DIR) not in sys.path:
-    sys.path.insert(0, str(BASE_DIR))
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+load_dotenv(ROOT / ".env")
 
-from backend.color_classifier import classify_vehicle_color  # noqa: E402
-from backend.database import AsyncEventWriter  # noqa: E402
-from backend.tracker import VehicleTracker  # noqa: E402
-from backend.vehicle_counter import VehicleCounter  # noqa: E402
-from config.settings import settings  # noqa: E402
+from backend.color import detect_color
+from backend.db import EventLogger
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-)
-logger = logging.getLogger("vehicle_pipeline")
-
-# COCO class IDs for vehicles
-VEHICLE_CLASS_NAMES: dict[int, str] = {
-    2: "car",
-    3: "motorcycle",
-    5: "bus",
-    7: "truck",
-}
-VEHICLE_CLASSES = list(VEHICLE_CLASS_NAMES.keys())
+# COCO classes for vehicles
+VEHICLE_TYPES = {2: "car", 3: "motorcycle", 5: "bus", 7: "truck"}
+OUTPUT_FPS = 15
 
 
-def resolve_ffmpeg_executable() -> Optional[str]:
-    """Locate local bundled ffmpeg.exe or system ffmpeg on PATH."""
-    bundled = BASE_DIR / "ffmpeg" / "bin" / "ffmpeg.exe"
-    if bundled.exists():
-        return str(bundled)
+def find_ffmpeg():
+    local_ffmpeg = ROOT / "ffmpeg" / "bin" / "ffmpeg.exe"
+    if local_ffmpeg.exists():
+        return str(local_ffmpeg)
     return shutil.which("ffmpeg")
 
 
-def start_rtsp_publisher(
-    width: int, height: int, fps: float, output_url: str
-) -> Optional[subprocess.Popen]:
-    """Start an FFmpeg child process that publishes raw BGR frames to MediaMTX."""
-    ffmpeg_bin = resolve_ffmpeg_executable()
-    if not ffmpeg_bin:
-        logger.warning("FFmpeg not found; annotated RTSP publishing disabled.")
+def start_rtsp_output(width, height, fps, url):
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        print("[warn] ffmpeg not found, skipping annotated RTSP output.")
         return None
 
-    safe_fps = max(1, min(int(round(fps)) if fps > 0 else 25, 60))
+    safe_fps = max(1, min(int(round(fps or OUTPUT_FPS)), 60))
     cmd = [
-        ffmpeg_bin,
-        "-y",
-        "-f",
-        "rawvideo",
-        "-vcodec",
-        "rawvideo",
-        "-pix_fmt",
-        "bgr24",
-        "-s",
-        f"{width}x{height}",
-        "-r",
-        str(safe_fps),
-        "-i",
-        "-",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-tune",
-        "zerolatency",
-        "-pix_fmt",
-        "yuv420p",
-        "-f",
-        "rtsp",
-        "-rtsp_transport",
-        "tcp",
-        output_url,
+        ffmpeg, "-y",
+        "-f", "rawvideo",
+        "-vcodec", "rawvideo",
+        "-pix_fmt", "bgr24",
+        "-s", f"{width}x{height}",
+        "-r", str(safe_fps),
+        "-i", "-",
+        "-c:v", "libx264",
+        "-preset", "ultrafast",
+        "-tune", "zerolatency",
+        "-g", str(safe_fps),
+        "-keyint_min", str(safe_fps),
+        "-bf", "0",
+        "-pix_fmt", "yuv420p",
+        "-f", "rtsp",
+        "-rtsp_transport", "tcp",
+        url,
     ]
-    try:
-        logger.info("Starting annotated RTSP stream publisher -> %s", output_url)
-        return subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-    except Exception as exc:
-        logger.warning("Could not launch FFmpeg RTSP publisher: %s", exc)
-        return None
+    return subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Real-Time Vehicle Analytics Pipeline (YOLOv8 + ByteTrack)"
-    )
-    parser.add_argument(
-        "--source",
-        default=settings.RTSP_URL,
-        help="Input RTSP URL or video file path",
-    )
-    parser.add_argument(
-        "--line-y",
-        type=int,
-        default=settings.COUNTING_LINE_Y,
-        help="Y-coordinate of virtual counting line",
-    )
-    parser.add_argument(
-        "--headless",
-        action="store_true",
-        default=settings.HEADLESS,
-        help="Disable OpenCV GUI window",
-    )
-    parser.add_argument(
-        "--no-rtsp-out",
-        action="store_true",
-        default=not settings.PUSH_ANNOTATED_RTSP,
-        help="Disable pushing annotated stream back to MediaMTX",
-    )
-    parser.add_argument(
-        "--no-db",
-        action="store_true",
-        default=False,
-        help="Disable PostgreSQL insertion (dry-run / offline smoke test)",
-    )
-    parser.add_argument(
-        "--max-frames",
-        type=int,
-        default=0,
-        help="Stop after processing N frames (0 = run continuously)",
-    )
-    return parser.parse_args()
+class ApiEventLogger:
+    """Sends vehicle crossing events to the FastAPI in-memory endpoint in the background."""
+
+    def __init__(self, api_url="http://127.0.0.1:8000/api/events"):
+        self.api_url = api_url
+        self.q = queue.Queue(maxsize=500)
+        self.running = True
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def log(self, vehicle_id, vehicle_type, color, direction):
+        try:
+            self.q.put_nowait({
+                "vehicle_id": int(vehicle_id),
+                "vehicle_type": vehicle_type,
+                "color": color,
+                "direction": direction,
+            })
+        except queue.Full:
+            pass
+
+    def _run(self):
+        while self.running or not self.q.empty():
+            try:
+                item = self.q.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if item is None:
+                self.q.task_done()
+                break
+            try:
+                data = json.dumps(item).encode("utf-8")
+                req = urllib.request.Request(
+                    self.api_url,
+                    data=data,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=2):
+                    pass
+            except Exception as err:
+                print(f"[api] event post failed: {err}")
+            finally:
+                self.q.task_done()
+
+    def close(self):
+        self.running = False
+        try:
+            self.q.put_nowait(None)
+        except queue.Full:
+            pass
+        self.thread.join(timeout=3)
 
 
-def run_pipeline(args: argparse.Namespace) -> None:
-    model_path = Path(settings.MODEL_PATH)
-    if not model_path.exists():
-        fallback = BASE_DIR / "yolov8n.pt"
-        model_path = fallback if fallback.exists() else model_path
+class LatestFrameReader:
+    """Continuously drains an RTSP/live VideoCapture so inference always gets the latest frame."""
 
-    logger.info("Loading primary detector model: %s", model_path)
-    model = YOLO(str(model_path))
+    def __init__(self, source):
+        self.source = source
+        self.cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG)
+        self.lock = threading.Lock()
+        self.latest_frame = None
+        self.running = False
+        self.thread = None
 
-    tracker = VehicleTracker()
-    counter = VehicleCounter(args.line_y)
-    db_writer: Optional[AsyncEventWriter] = None if args.no_db else AsyncEventWriter()
+    def isOpened(self):
+        return self.cap.isOpened()
 
-    logger.info("Connecting to video source: %s", args.source)
-    cap = cv2.VideoCapture(args.source, cv2.CAP_FFMPEG)
+    def get(self, prop):
+        return self.cap.get(prop)
+
+    def start(self):
+        self.running = True
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def _loop(self):
+        while self.running:
+            ok, frame = self.cap.read()
+            if not ok:
+                print("Lost stream, retrying in 2s...")
+                self.cap.release()
+                time.sleep(2)
+                self.cap = cv2.VideoCapture(self.source, cv2.CAP_FFMPEG)
+                continue
+            with self.lock:
+                self.latest_frame = frame
+
+    def read_latest(self):
+        with self.lock:
+            if self.latest_frame is None:
+                return False, None
+            return True, self.latest_frame.copy()
+
+    def release(self):
+        self.running = False
+        if self.thread:
+            self.thread.join(timeout=2)
+        self.cap.release()
+
+
+def draw_overlay(frame, detections, line_y, inbound_count, outbound_count):
+    """Draw tracked vehicle boxes, counting line, and totals onto a frame copy."""
+    out = frame.copy()
+    for x1, y1, x2, y2, label in detections:
+        cv2.rectangle(out, (x1, y1), (x2, y2), (0, 200, 120), 2)
+        cv2.putText(out, label, (x1, max(20, y1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 200, 120), 2)
+
+    cv2.line(out, (0, line_y), (out.shape[1], line_y), (0, 140, 255), 2)
+    total = inbound_count + outbound_count
+    cv2.putText(
+        out,
+        f"Total: {total} (In: {inbound_count}, Out: {outbound_count})",
+        (20, 35),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.85,
+        (255, 255, 255),
+        2,
+    )
+    return out
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Vehicle detection, tracking and counting")
+    parser.add_argument("--source", default=os.getenv("RTSP_URL", "rtsp://127.0.0.1:8554/traffic"))
+    parser.add_argument("--line-y", type=int, default=int(os.getenv("COUNTING_LINE_Y", "400")))
+    parser.add_argument("--headless", action="store_true", help="Run without OpenCV window")
+    parser.add_argument("--no-rtsp-out", action="store_true", help="Do not push annotated stream to MediaMTX")
+    parser.add_argument("--no-db", action="store_true", help="Skip PostgreSQL inserts (for testing)")
+    parser.add_argument("--max-frames", type=int, default=0, help="Stop after N frames (0 = continuous)")
+    args = parser.parse_args()
+
+    model_file = ROOT / "models" / "yolov8n.pt"
+    if not model_file.exists():
+        model_file = ROOT / "yolov8n.pt"
+
+    print(f"Loading model: {model_file}")
+    model = YOLO(str(model_file))
+
+    is_stream = str(args.source).startswith(("rtsp://", "http://", "https://"))
+    reader = LatestFrameReader(args.source) if is_stream else None
+    cap = reader if is_stream else cv2.VideoCapture(args.source, cv2.CAP_FFMPEG)
     if not cap.isOpened():
-        logger.error(
-            "Cannot connect to video source '%s'. Check MediaMTX and FFmpeg.",
-            args.source,
-        )
-        if db_writer is not None:
-            db_writer.close()
+        print(f"Error: could not open video source '{args.source}'")
         sys.exit(1)
 
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 1280
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 720
-    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
-    logger.info("Stream connected (%dx%d @ %.1f FPS)", width, height, fps)
+    src_fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+    print(f"Stream opened: {width}x{height} @ {src_fps:.1f} fps")
 
-    rtsp_proc: Optional[subprocess.Popen] = None
+    if reader:
+        reader.start()
+
+    rtsp_out = None
     if not args.no_rtsp_out:
-        rtsp_proc = start_rtsp_publisher(
-            width, height, fps, settings.ANNOTATED_RTSP_URL
-        )
+        out_url = os.getenv("ANNOTATED_RTSP_URL", "rtsp://127.0.0.1:8554/annotated")
+        out_fps = OUTPUT_FPS if is_stream else src_fps
+        print(f"Publishing annotated stream to {out_url} @ {out_fps:.0f} fps")
+        rtsp_out = start_rtsp_output(width, height, out_fps, out_url)
 
-    # Cache last known color per track_id to stabilize display labels
-    track_colors: dict[int, str] = {}
-    is_live_stream = str(args.source).lower().startswith(
-        ("rtsp://", "rtsps://", "http://", "https://", "rtmp://")
-    )
-    frame_count = 0
+    db_logger = ApiEventLogger() if args.no_db else EventLogger()
+
+    prev_y = {}          # track_id -> previous center y
+    counted_ids = set()  # track_ids already counted so we don't double-count
+    track_colors = {}    # keep a steady color label per track_id
+    inbound_count = 0
+    outbound_count = 0
+    frame_num = 0
+
+    state_lock = threading.Lock()
+    latest_detections = []
+    writer_running = True
+
+    def push_rtsp_loop():
+        interval = 1.0 / OUTPUT_FPS
+        while writer_running and rtsp_out and rtsp_out.stdin:
+            t0 = time.monotonic()
+            ok_f, raw = reader.read_latest()
+            if ok_f and raw is not None:
+                with state_lock:
+                    dets = list(latest_detections)
+                    in_c = inbound_count
+                    out_c = outbound_count
+                annotated = draw_overlay(raw, dets, args.line_y, in_c, out_c)
+                try:
+                    rtsp_out.stdin.write(annotated.tobytes())
+                except BrokenPipeError:
+                    break
+            elapsed = time.monotonic() - t0
+            if elapsed < interval:
+                time.sleep(interval - elapsed)
+
+    writer_thread = None
+    if is_stream and rtsp_out:
+        writer_thread = threading.Thread(target=push_rtsp_loop, daemon=True)
+        writer_thread.start()
 
     try:
         while True:
-            ret, frame = cap.read()
-            if not ret:
-                if not is_live_stream:
-                    logger.info("Reached end of video file '%s'.", args.source)
+            if reader:
+                ok, frame = reader.read_latest()
+                if not ok:
+                    time.sleep(0.05)
+                    continue
+            else:
+                ok, frame = cap.read()
+                if not ok:
+                    print("Finished reading video file.")
                     break
-                logger.warning("Frame read failed; attempting stream reconnect...")
-                cap.release()
-                time.sleep(2.0)
-                cap = cv2.VideoCapture(args.source, cv2.CAP_FFMPEG)
-                if not cap.isOpened():
-                    logger.error("Reconnect failed. Exiting pipeline.")
-                    break
-                continue
 
-            frame_count += 1
-
+            frame_num += 1
             results = model.track(
                 frame,
                 persist=True,
                 tracker="bytetrack.yaml",
-                classes=VEHICLE_CLASSES,
-                conf=settings.CONFIDENCE_THRESHOLD,
-                imgsz=640,
+                classes=list(VEHICLE_TYPES.keys()),
+                conf=float(os.getenv("CONFIDENCE_THRESHOLD", "0.3")),
+                imgsz=480,
                 verbose=False,
             )
-            result = results[0]
 
-            track_ids = (
-                result.boxes.id.int().cpu().tolist()
-                if result.boxes.id is not None
-                else None
-            )
-            current_ids = tracker.update(track_ids)
-
-            annotated_frame = frame.copy()
-
-            for box in result.boxes:
-                x1, y1, x2, y2 = map(int, box.xyxy[0].cpu().numpy())
-                x1 = max(0, x1)
-                y1 = max(0, y1)
-                x2 = min(frame.shape[1], x2)
-                y2 = min(frame.shape[0], y2)
+            frame_detections = []
+            boxes = results[0].boxes
+            for box in boxes:
+                x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+                x1, y1 = max(0, x1), max(0, y1)
+                x2, y2 = min(frame.shape[1], x2), min(frame.shape[0], y2)
                 if x2 <= x1 or y2 <= y1:
                     continue
 
-                cls_id = int(box.cls[0].item()) if box.cls is not None else 2
-                vehicle_type = VEHICLE_CLASS_NAMES.get(cls_id, "vehicle")
-                conf = float(box.conf[0].item()) if box.conf is not None else 0.0
-                vehicle_id = int(box.id.item()) if box.id is not None else None
+                cls_id = int(box.cls[0].item())
+                vtype = VEHICLE_TYPES.get(cls_id, "vehicle")
+                tid = int(box.id.item()) if box.id is not None else None
 
-                crop = frame[y1:y2, x1:x2]
-                color = classify_vehicle_color(crop)
-                if vehicle_id is not None:
-                    if color != "Unknown" or vehicle_id not in track_colors:
-                        track_colors[vehicle_id] = color
-                    color = track_colors.get(vehicle_id, color)
+                # Crop bounding box and detect vehicle color
+                color = detect_color(frame[y1:y2, x1:x2])
+                if tid is not None:
+                    if color != "Unknown" or tid not in track_colors:
+                        track_colors[tid] = color
+                    color = track_colors.get(tid, color)
 
-                # Line crossing detection + async PostgreSQL logging
-                if vehicle_id is not None:
-                    center_x = (x1 + x2) // 2
-                    center_y = (y1 + y2) // 2
-                    crossing = counter.update(vehicle_id, center_x, center_y)
-                    if crossing is not None:
-                        logger.info(
-                            "CROSSING | ID=%d | Type=%s | Color=%s | Dir=%s | Conf=%.2f",
-                            crossing.vehicle_id,
-                            vehicle_type,
-                            color,
-                            crossing.direction,
-                            conf,
-                        )
-                        if db_writer is not None:
-                            db_writer.enqueue(
-                                vehicle_id=crossing.vehicle_id,
-                                vehicle_type=vehicle_type,
-                                vehicle_color=color,
-                                direction=crossing.direction,
-                                confidence=conf,
-                            )
+                    cy = (y1 + y2) // 2
+                    if tid in prev_y and tid not in counted_ids:
+                        direction = None
+                        if prev_y[tid] < args.line_y <= cy:
+                            direction = "inbound"
+                            inbound_count += 1
+                        elif prev_y[tid] > args.line_y >= cy:
+                            direction = "outbound"
+                            outbound_count += 1
 
-                # Draw bounding box and label
-                label = (
-                    f"#{vehicle_id} {vehicle_type} ({color})"
-                    if vehicle_id is not None
-                    else f"{vehicle_type} ({color})"
-                )
-                cv2.rectangle(annotated_frame, (x1, y1), (x2, y2), (16, 185, 129), 2)
-                cv2.putText(
-                    annotated_frame,
-                    label,
-                    (x1, max(20, y1 - 8)),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.55,
-                    (16, 185, 129),
-                    2,
-                )
+                        if direction:
+                            counted_ids.add(tid)
+                            print(f"Counted #{tid} | {vtype} | {color} | {direction}")
+                            if db_logger:
+                                db_logger.log(tid, vtype, color, direction)
 
-            # Draw virtual counting line & HUD overlay
-            cv2.line(
-                annotated_frame,
-                (0, args.line_y),
-                (frame.shape[1], args.line_y),
-                (0, 140, 255),
-                2,
-            )
-            cv2.putText(
-                annotated_frame,
-                f"Active: {len(current_ids)} | Crossed: {counter.get_count()} "
-                f"(In: {counter.inbound_count}, Out: {counter.outbound_count})",
-                (20, 36),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.8,
-                (255, 255, 255),
-                2,
-            )
+                    prev_y[tid] = cy
 
-            # Push annotated frame to MediaMTX if FFmpeg pipe is alive
-            if rtsp_proc is not None and rtsp_proc.stdin is not None:
+                label = f"#{tid} {vtype} ({color})" if tid is not None else f"{vtype} ({color})"
+                frame_detections.append((x1, y1, x2, y2, label))
+
+            with state_lock:
+                latest_detections = frame_detections
+
+            annotated = draw_overlay(frame, frame_detections, args.line_y, inbound_count, outbound_count)
+
+            if not is_stream and rtsp_out and rtsp_out.stdin:
                 try:
-                    rtsp_proc.stdin.write(annotated_frame.tobytes())
+                    rtsp_out.stdin.write(annotated.tobytes())
                 except BrokenPipeError:
-                    logger.warning("Annotated RTSP FFmpeg pipe closed.")
-                    rtsp_proc = None
+                    rtsp_out = None
 
             if not args.headless:
-                cv2.imshow("Vehicle Analytics - Real-Time Pipeline", annotated_frame)
+                cv2.imshow("Vehicle Analytics", annotated)
                 if cv2.waitKey(1) & 0xFF == ord("q"):
                     break
 
-            if args.max_frames > 0 and frame_count >= args.max_frames:
-                logger.info("Reached max frames limit (%d). Stopping.", args.max_frames)
+            if args.max_frames and frame_num >= args.max_frames:
                 break
 
     except KeyboardInterrupt:
-        logger.info("Pipeline interrupted by user.")
+        print("Stopped by user.")
     finally:
+        writer_running = False
+        if writer_thread:
+            writer_thread.join(timeout=2)
         cap.release()
-        if rtsp_proc is not None:
+        if rtsp_out:
             try:
-                if rtsp_proc.stdin:
-                    rtsp_proc.stdin.close()
-                rtsp_proc.terminate()
+                if rtsp_out.stdin:
+                    rtsp_out.stdin.close()
+                rtsp_out.terminate()
             except Exception:
                 pass
         if not args.headless:
             cv2.destroyAllWindows()
-        if db_writer is not None:
-            db_writer.close()
-        logger.info("Vehicle analytics pipeline stopped cleanly.")
+        if db_logger:
+            db_logger.close()
 
 
 if __name__ == "__main__":
-    run_pipeline(parse_args())
+    main()
